@@ -9,7 +9,7 @@ import type { Migration } from './index.js';
 export const migration019: Migration = {
   version: 19,
   name: 'approvals-notified-approvers',
-  up(db) {
-    db.exec(`ALTER TABLE pending_approvals ADD COLUMN notified_approver_ids TEXT;`);
+  async up(db) {
+    await db.exec(`ALTER TABLE pending_approvals ADD COLUMN notified_approver_ids TEXT;`);
   },
 };

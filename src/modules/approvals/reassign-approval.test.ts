@@ -69,14 +69,14 @@ async function mountMockAdapter(channelType: string): Promise<{ delivered: Outbo
   return { delivered };
 }
 
-beforeEach(() => {
+beforeEach(async () => {
   if (fs.existsSync(TEST_DIR)) fs.rmSync(TEST_DIR, { recursive: true, force: true });
   fs.mkdirSync(TEST_DIR, { recursive: true });
-  const db = initTestDb();
-  runMigrations(db);
+  const db = await initTestDb();
+  await runMigrations(db);
 
-  createAgentGroup({ id: 'ag-1', name: 'Agent', folder: 'agent', agent_provider: null, created_at: now() });
-  createSession({
+  await createAgentGroup({ id: 'ag-1', name: 'Agent', folder: 'agent', agent_provider: null, created_at: now() });
+  await createSession({
     id: 'sess-1',
     agent_group_id: 'ag-1',
     messaging_group_id: null,
@@ -91,7 +91,7 @@ beforeEach(() => {
 
 afterEach(async () => {
   await teardownChannelAdapters();
-  closeDb();
+  await closeDb();
   if (fs.existsSync(TEST_DIR)) fs.rmSync(TEST_DIR, { recursive: true, force: true });
 });
 
@@ -105,7 +105,7 @@ describe('reassignApproval', () => {
 
   it('returns error for already-resolved approval', async () => {
     const { reassignApproval } = await import('./primitive.js');
-    createPendingApproval({
+    await createPendingApproval({
       approval_id: 'appr-done',
       session_id: 'sess-1',
       request_id: 'appr-done',
@@ -124,7 +124,7 @@ describe('reassignApproval', () => {
 
   it('returns error when no admins are configured', async () => {
     const { reassignApproval } = await import('./primitive.js');
-    createPendingApproval({
+    await createPendingApproval({
       approval_id: 'appr-1',
       session_id: 'sess-1',
       request_id: 'appr-1',
@@ -142,12 +142,24 @@ describe('reassignApproval', () => {
 
   it('auto-picks next admin skipping already-notified, updates notified_approver_ids', async () => {
     await mountMockAdapter('telegram');
-    upsertUser({ id: 'telegram:111', kind: 'telegram', display_name: null, created_at: now() });
-    upsertUser({ id: 'telegram:222', kind: 'telegram', display_name: null, created_at: now() });
-    grantRole({ user_id: 'telegram:111', role: 'admin', agent_group_id: null, granted_by: null, granted_at: now() });
-    grantRole({ user_id: 'telegram:222', role: 'admin', agent_group_id: null, granted_by: null, granted_at: now() });
+    await upsertUser({ id: 'telegram:111', kind: 'telegram', display_name: null, created_at: now() });
+    await upsertUser({ id: 'telegram:222', kind: 'telegram', display_name: null, created_at: now() });
+    await grantRole({
+      user_id: 'telegram:111',
+      role: 'admin',
+      agent_group_id: null,
+      granted_by: null,
+      granted_at: now(),
+    });
+    await grantRole({
+      user_id: 'telegram:222',
+      role: 'admin',
+      agent_group_id: null,
+      granted_by: null,
+      granted_at: now(),
+    });
 
-    createPendingApproval({
+    await createPendingApproval({
       approval_id: 'appr-2',
       session_id: 'sess-1',
       agent_group_id: 'ag-1',
@@ -169,7 +181,7 @@ describe('reassignApproval', () => {
     expect(result.message).toContain('telegram:222');
 
     // notified list should now include both
-    const updated = getPendingApproval('appr-2');
+    const updated = await getPendingApproval('appr-2');
     const notified = JSON.parse(updated!.notified_approver_ids!);
     expect(notified).toContain('telegram:111');
     expect(notified).toContain('telegram:222');
@@ -177,10 +189,16 @@ describe('reassignApproval', () => {
 
   it('returns error when all admins have already been notified', async () => {
     await mountMockAdapter('telegram');
-    upsertUser({ id: 'telegram:111', kind: 'telegram', display_name: null, created_at: now() });
-    grantRole({ user_id: 'telegram:111', role: 'admin', agent_group_id: null, granted_by: null, granted_at: now() });
+    await upsertUser({ id: 'telegram:111', kind: 'telegram', display_name: null, created_at: now() });
+    await grantRole({
+      user_id: 'telegram:111',
+      role: 'admin',
+      agent_group_id: null,
+      granted_by: null,
+      granted_at: now(),
+    });
 
-    createPendingApproval({
+    await createPendingApproval({
       approval_id: 'appr-3',
       session_id: 'sess-1',
       agent_group_id: 'ag-1',
@@ -201,12 +219,24 @@ describe('reassignApproval', () => {
 
   it('reassigns to explicit toUserId when provided', async () => {
     await mountMockAdapter('telegram');
-    upsertUser({ id: 'telegram:111', kind: 'telegram', display_name: null, created_at: now() });
-    upsertUser({ id: 'telegram:333', kind: 'telegram', display_name: null, created_at: now() });
-    grantRole({ user_id: 'telegram:111', role: 'admin', agent_group_id: null, granted_by: null, granted_at: now() });
-    grantRole({ user_id: 'telegram:333', role: 'admin', agent_group_id: null, granted_by: null, granted_at: now() });
+    await upsertUser({ id: 'telegram:111', kind: 'telegram', display_name: null, created_at: now() });
+    await upsertUser({ id: 'telegram:333', kind: 'telegram', display_name: null, created_at: now() });
+    await grantRole({
+      user_id: 'telegram:111',
+      role: 'admin',
+      agent_group_id: null,
+      granted_by: null,
+      granted_at: now(),
+    });
+    await grantRole({
+      user_id: 'telegram:333',
+      role: 'admin',
+      agent_group_id: null,
+      granted_by: null,
+      granted_at: now(),
+    });
 
-    createPendingApproval({
+    await createPendingApproval({
       approval_id: 'appr-4',
       session_id: 'sess-1',
       agent_group_id: 'ag-1',
@@ -227,16 +257,22 @@ describe('reassignApproval', () => {
     expect(result.ok).toBe(true);
     expect(result.message).toContain('telegram:333');
 
-    const updated = getPendingApproval('appr-4');
+    const updated = await getPendingApproval('appr-4');
     expect(updated?.approver_user_id).toBe('telegram:333');
   });
 
   it('returns error when explicit toUserId is not an admin', async () => {
-    upsertUser({ id: 'telegram:stranger', kind: 'telegram', display_name: null, created_at: now() });
-    upsertUser({ id: 'telegram:admin', kind: 'telegram', display_name: null, created_at: now() });
-    grantRole({ user_id: 'telegram:admin', role: 'admin', agent_group_id: null, granted_by: null, granted_at: now() });
+    await upsertUser({ id: 'telegram:stranger', kind: 'telegram', display_name: null, created_at: now() });
+    await upsertUser({ id: 'telegram:admin', kind: 'telegram', display_name: null, created_at: now() });
+    await grantRole({
+      user_id: 'telegram:admin',
+      role: 'admin',
+      agent_group_id: null,
+      granted_by: null,
+      granted_at: now(),
+    });
 
-    createPendingApproval({
+    await createPendingApproval({
       approval_id: 'appr-5',
       session_id: 'sess-1',
       agent_group_id: 'ag-1',

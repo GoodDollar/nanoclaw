@@ -21,26 +21,39 @@
  * exposing just user-roles/user-dms) is more churn than it's worth. Revisit
  * if either module becomes genuinely optional (see REFACTOR_PLAN open q #3).
  */
-import { normalizeOptions, type RawOption } from '../../channels/ask-question.js';
-import { getMessagingGroup } from '../../db/messaging-groups.js';
 import {
-  createPendingApproval,
-  getSession,
-  updateApprovalApprover,
-  updateApprovalNotifiedApprovers,
-} from '../../db/sessions.js';
+  CardTooLongError,
+  cardQuestionTooLong,
+  normalizeOptions,
+  type RawOption,
+} from '../../channels/ask-question.js';
+import { getMessagingGroup } from '../../db/messaging-groups.js';
+import { createPendingApproval, deletePendingApproval, getSession, updateApprovalApprover } from '../../db/sessions.js';
 import { getDeliveryAdapter } from '../../delivery.js';
-import { wakeContainer } from '../../container-runner.js';
+import { requestWake } from '../../request-wake.js';
 import { log } from '../../log.js';
 import { writeSessionMessage } from '../../session-manager.js';
 import type { MessagingGroup, PendingApproval, Session } from '../../types.js';
 import { getAdminsOfAgentGroup, getGlobalAdmins, getOwners, hasAdminPrivilege } from '../permissions/db/user-roles.js';
 import { ensureUserDm } from '../permissions/user-dm.js';
 
-/** Two-button approval UI — the only options the primitive supports today. */
+/**
+ * Card value for the "Reject with reason…" button. Selecting it doesn't
+ * finalize the reject — it holds the row and captures the approver's next DM
+ * as a one-line reason relayed to the requesting agent. See reason-capture.ts.
+ */
+export const REJECT_WITH_REASON_VALUE = 'reject_with_reason';
+
+/**
+ * Three-button approval UI. Plain Reject is the instant fast path; "Reject with
+ * reason…" opts into the reason-capture flow. Shared by every module approval
+ * (create_agent, install_packages, add_mcp_server). Gateway approvals use the
+ * core gateway coordinator's two-button decision flow.
+ */
 const APPROVAL_OPTIONS: RawOption[] = [
-  { label: 'Approve', selectedLabel: '✅ Approved', value: 'approve' },
-  { label: 'Reject', selectedLabel: '❌ Rejected', value: 'reject' },
+  { label: 'Approve', selectedLabel: '✅ Approved', value: 'approve', style: 'primary' },
+  { label: 'Reject', selectedLabel: '❌ Rejected', value: 'reject', style: 'danger' },
+  { label: 'Reject with reason…', selectedLabel: '📝 Rejected (awaiting reason)', value: REJECT_WITH_REASON_VALUE },
 ];
 
 // ── Approval handler registry ──
@@ -51,10 +64,16 @@ const APPROVAL_OPTIONS: RawOption[] = [
 export interface ApprovalHandlerContext {
   session: Session;
   payload: Record<string, unknown>;
+  /**
+   * The verified approval row — the grant an approved continuation carries
+   * when it re-enters its guarded entry point. Still live here; resolution
+   * deletes it after the handler returns, so a grant executes exactly once.
+   */
+  approval: PendingApproval;
   /** User ID of the admin who approved. Empty string if unknown. */
   userId: string;
   /** Send a system chat message to the requesting agent's session. */
-  notify: (text: string) => void;
+  notify: (text: string) => Promise<void>;
 }
 
 export type ApprovalHandler = (ctx: ApprovalHandlerContext) => Promise<void>;
@@ -122,7 +141,7 @@ export async function notifyApprovalResolved(event: ApprovalResolvedEvent): Prom
  * Ordered list of user IDs eligible to approve an action for the given agent
  * group. Preference: admins @ that group → global admins → owners.
  */
-export function pickApprover(agentGroupId: string | null): string[] {
+export async function pickApprover(agentGroupId: string | null): Promise<string[]> {
   const approvers: string[] = [];
   const seen = new Set<string>();
   const add = (id: string): void => {
@@ -133,10 +152,10 @@ export function pickApprover(agentGroupId: string | null): string[] {
   };
 
   if (agentGroupId) {
-    for (const r of getAdminsOfAgentGroup(agentGroupId)) add(r.user_id);
+    for (const r of await getAdminsOfAgentGroup(agentGroupId)) add(r.user_id);
   }
-  for (const r of getGlobalAdmins()) add(r.user_id);
-  for (const r of getOwners()) add(r.user_id);
+  for (const r of await getGlobalAdmins()) add(r.user_id);
+  for (const r of await getOwners()) add(r.user_id);
 
   return approvers;
 }
@@ -146,27 +165,33 @@ export function pickApprover(agentGroupId: string | null): string[] {
  * pair we can actually deliver to. Returns null if nobody is reachable.
  *
  * Tie-break: prefer approvers reachable on the same channel kind as the
- * origin; else first in list. Resolution uses ensureUserDm, which may
- * trigger a platform openDM call on cache miss.
+ * origin; else first in list. A same-channel origin resolves through its
+ * exact adapter instance.
  *
+ * @param originInstanceOrExclude - Adapter instance to resolve same-channel DMs through,
+ * or a legacy exclude list when passed as an array.
  * @param exclude - User IDs to skip (already notified). Defaults to [].
  */
 export async function pickApprovalDelivery(
   approvers: string[],
   originChannelType: string,
+  originInstanceOrExclude?: string | string[],
   exclude: string[] = [],
 ): Promise<{ userId: string; messagingGroup: MessagingGroup } | null> {
-  const excludeSet = new Set(exclude);
+  const originInstance = typeof originInstanceOrExclude === 'string' ? originInstanceOrExclude : undefined;
+  const excludeIds = Array.isArray(originInstanceOrExclude) ? originInstanceOrExclude : exclude;
+  const excludeSet = new Set(excludeIds);
   const candidates = approvers.filter((id) => !excludeSet.has(id));
 
   if (originChannelType) {
     for (const userId of candidates) {
       if (channelTypeOf(userId) !== originChannelType) continue;
-      const mg = await ensureUserDm(userId);
+      const mg = await ensureUserDm(userId, originInstance === undefined ? undefined : { instance: originInstance });
       if (mg) return { userId, messagingGroup: mg };
     }
   }
   for (const userId of candidates) {
+    if (originChannelType && channelTypeOf(userId) === originChannelType) continue;
     const mg = await ensureUserDm(userId);
     if (mg) return { userId, messagingGroup: mg };
   }
@@ -178,11 +203,19 @@ function channelTypeOf(userId: string): string {
   return idx < 0 ? '' : userId.slice(0, idx);
 }
 
+/**
+ * A card joins the requester's thread only when it lands in the requester's own
+ * chat; a thread id from any other chat means nothing in the approver's DM.
+ */
+export function approvalCardThread(session: Session, target: MessagingGroup): string | null {
+  return session.messaging_group_id === target.id ? session.thread_id : null;
+}
+
 // ── Request API ──
 
 /** Send a system chat to the agent's session. Used by callers and by the response handler. */
-export function notifyAgent(session: Session, text: string): void {
-  writeSessionMessage(session.agent_group_id, session.id, {
+export async function notifyAgent(session: Session, text: string): Promise<void> {
+  await writeSessionMessage(session.agent_group_id, session.id, {
     id: `sys-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
     kind: 'chat',
     timestamp: new Date().toISOString(),
@@ -191,10 +224,8 @@ export function notifyAgent(session: Session, text: string): void {
     threadId: null,
     content: JSON.stringify({ text, sender: 'system', senderId: 'system' }),
   });
-  const fresh = getSession(session.id);
-  if (fresh) {
-    wakeContainer(fresh).catch((err) => log.error('Failed to wake container after notification', { err }));
-  }
+  const fresh = await getSession(session.id);
+  if (fresh) await requestWake(fresh, 'inbound-message');
 }
 
 export interface RequestApprovalOptions {
@@ -221,34 +252,46 @@ export interface RequestApprovalOptions {
 export async function requestApproval(opts: RequestApprovalOptions): Promise<void> {
   const { session, action, payload, title, question, agentName, approverUserId } = opts;
 
-  const approvers = approverUserId ? [approverUserId] : pickApprover(session.agent_group_id);
-  if (approvers.length === 0) {
-    notifyAgent(session, `${action} failed: no owner or admin configured to approve.`);
+  // The approver must see the whole request: refuse what a card can't show in full.
+  const tooLong = cardQuestionTooLong(title, question);
+  if (tooLong) {
+    await notifyAgent(session, `${action} failed: ${tooLong}. Shorten the request and try again.`);
     return;
   }
 
-  const originChannelType = session.messaging_group_id
-    ? (getMessagingGroup(session.messaging_group_id)?.channel_type ?? '')
-    : '';
+  const approvers = approverUserId ? [approverUserId] : await pickApprover(session.agent_group_id);
+  if (approvers.length === 0) {
+    await notifyAgent(session, `${action} failed: no owner or admin configured to approve.`);
+    return;
+  }
 
-  const target = await pickApprovalDelivery(approvers, originChannelType);
+  const origin = session.messaging_group_id ? await getMessagingGroup(session.messaging_group_id) : undefined;
+  const originChannelType = origin?.channel_type ?? '';
+
+  const target = await pickApprovalDelivery(approvers, originChannelType, origin?.instance);
   if (!target) {
-    notifyAgent(session, `${action} failed: no DM channel found for any eligible approver.`);
+    await notifyAgent(session, `${action} failed: no DM channel found for any eligible approver.`);
     return;
   }
 
   const approvalId = `appr-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
   const normalizedOptions = normalizeOptions(APPROVAL_OPTIONS);
-  createPendingApproval({
+  await createPendingApproval({
     approval_id: approvalId,
     session_id: session.id,
     request_id: approvalId,
     action,
     payload: JSON.stringify(payload),
     created_at: new Date().toISOString(),
+    channel_type: target.messagingGroup.channel_type,
+    platform_id: target.messagingGroup.platform_id,
+    instance: target.messagingGroup.instance ?? null,
     title,
+    question,
     options_json: JSON.stringify(normalizedOptions),
-    approver_user_id: approverUserId ?? null,
+    // The DM'd approver is the identity this card was routed to; recording it
+    // makes resolution exact — only that user may decide the row.
+    approver_user_id: approverUserId ?? target.userId ?? null,
     notified_approver_ids: JSON.stringify([target.userId]),
   });
 
@@ -258,7 +301,7 @@ export async function requestApproval(opts: RequestApprovalOptions): Promise<voi
       await adapter.deliver(
         target.messagingGroup.channel_type,
         target.messagingGroup.platform_id,
-        null,
+        approvalCardThread(session, target.messagingGroup),
         'chat-sdk',
         JSON.stringify({
           type: 'ask_question',
@@ -267,10 +310,20 @@ export async function requestApproval(opts: RequestApprovalOptions): Promise<voi
           question,
           options: APPROVAL_OPTIONS,
         }),
+        undefined,
+        target.messagingGroup.instance,
       );
     } catch (err) {
       log.error('Failed to deliver approval card', { action, approvalId, err });
-      notifyAgent(session, `${action} failed: could not deliver approval request to ${target.userId}.`);
+      // The single delivery target never saw the card — remove the row so it
+      // can't linger as a pending approval nobody can act on.
+      await deletePendingApproval(approvalId);
+      // A card the channel refused as too long says why, so the agent can shorten it.
+      const reason =
+        err instanceof CardTooLongError
+          ? `${err.message}. Shorten the request and try again.`
+          : `could not deliver approval request to ${target.userId}.`;
+      await notifyAgent(session, `${action} failed: ${reason}`);
       return;
     }
   }
@@ -284,7 +337,7 @@ export interface ReassignApprovalOptions {
   approvalId: string;
   /** When provided, deliver to this specific user instead of auto-picking the next eligible admin. */
   toUserId?: string;
-  /** The agent group ID of the requesting session (used for logging only). */
+  /** Agent group requesting the reassignment (for logging only). */
   agentGroupId?: string | null;
 }
 
@@ -294,59 +347,46 @@ export interface ReassignApprovalResult {
 }
 
 /**
- * Re-deliver a pending approval card to the next available admin (or a
- * specific admin when `toUserId` is provided), skipping anyone who has
- * already been notified.
- *
- * Called from:
- *   - `ncl approvals reassign --id <id> [--to <user-id>]` (CLI path)
- *   - The `reassign_approval` delivery-action handler (MCP tool path)
+ * Re-deliver a pending approval card to another eligible admin.
  */
 export async function reassignApproval(opts: ReassignApprovalOptions): Promise<ReassignApprovalResult> {
   const { approvalId, toUserId, agentGroupId } = opts;
-
   const { getPendingApproval } = await import('../../db/sessions.js');
-  const approval = getPendingApproval(approvalId);
-  if (!approval) {
-    return { ok: false, message: `Approval not found: ${approvalId}` };
-  }
-  if (approval.status !== 'pending') {
+  const approval = await getPendingApproval(approvalId);
+  if (!approval) return { ok: false, message: `Approval not found: ${approvalId}` };
+  if (approval.status !== 'pending')
     return { ok: false, message: `Approval ${approvalId} is already ${approval.status}` };
-  }
 
   const alreadyNotified: string[] = approval.notified_approver_ids
     ? (JSON.parse(approval.notified_approver_ids) as string[])
     : [];
 
-  // Determine target admin
   let targetUserId: string;
   let messagingGroup: MessagingGroup;
 
   if (toUserId) {
-    // Explicit target — validate it's a real admin
-    const targetAgentGroupId = approval.agent_group_id ?? null;
+    const targetAgentGroupId = approval.agent_group_id ?? '';
     const isEligible =
-      hasAdminPrivilege(toUserId, targetAgentGroupId ?? '') ||
-      getGlobalAdmins().some((r) => r.user_id === toUserId) ||
-      getOwners().some((r) => r.user_id === toUserId);
-    if (!isEligible) {
-      return { ok: false, message: `User ${toUserId} does not have admin privilege for this approval.` };
-    }
+      (await hasAdminPrivilege(toUserId, targetAgentGroupId)) ||
+      (await getGlobalAdmins()).some((r) => r.user_id === toUserId) ||
+      (await getOwners()).some((r) => r.user_id === toUserId);
+    if (!isEligible) return { ok: false, message: `User ${toUserId} does not have admin privilege for this approval.` };
+
     const dm = await ensureUserDm(toUserId);
-    if (!dm) {
-      return { ok: false, message: `No DM channel found for ${toUserId}.` };
-    }
+    if (!dm) return { ok: false, message: `No DM channel found for ${toUserId}.` };
     targetUserId = toUserId;
     messagingGroup = dm;
   } else {
-    // Auto-pick: prefer same channel kind as origin (if known), skip already notified
-    const approvers = pickApprover(approval.agent_group_id ?? null);
-    if (approvers.length === 0) {
-      return { ok: false, message: 'No owner or admin configured to approve.' };
-    }
+    const approvers = await pickApprover(approval.agent_group_id ?? null);
+    if (approvers.length === 0) return { ok: false, message: 'No owner or admin configured to approve.' };
 
     const originChannelType = approval.channel_type ?? '';
-    const target = await pickApprovalDelivery(approvers, originChannelType, alreadyNotified);
+    const target = await pickApprovalDelivery(
+      approvers,
+      originChannelType,
+      approval.instance ?? undefined,
+      alreadyNotified,
+    );
     if (!target) {
       return {
         ok: false,
@@ -357,11 +397,14 @@ export async function reassignApproval(opts: ReassignApprovalOptions): Promise<R
     messagingGroup = target.messagingGroup;
   }
 
-  // Deliver the card
-  const options: RawOption[] = JSON.parse(approval.options_json);
   const adapter = getDeliveryAdapter();
-  if (!adapter) {
-    return { ok: false, message: 'No delivery adapter available.' };
+  if (!adapter) return { ok: false, message: 'No delivery adapter available.' };
+
+  let options: RawOption[] = [];
+  try {
+    options = JSON.parse(approval.options_json) as RawOption[];
+  } catch {
+    options = APPROVAL_OPTIONS;
   }
 
   try {
@@ -377,15 +420,16 @@ export async function reassignApproval(opts: ReassignApprovalOptions): Promise<R
         question: `[Reassigned] ${approval.title}`,
         options,
       }),
+      undefined,
+      messagingGroup.instance,
     );
   } catch (err) {
     log.error('Failed to deliver reassigned approval card', { approvalId, targetUserId, err });
     return { ok: false, message: `Could not deliver approval card to ${targetUserId}.` };
   }
 
-  // Update the row: new approver + extend notified list (deduped)
   const updatedNotified = [...new Set([...alreadyNotified, targetUserId])];
-  updateApprovalApprover(approvalId, targetUserId, updatedNotified);
+  await updateApprovalApprover(approvalId, targetUserId, updatedNotified);
 
   log.info('Approval reassigned', { approvalId, targetUserId, agentGroupId });
   return { ok: true, message: `Approval ${approvalId} reassigned to ${targetUserId}.` };
