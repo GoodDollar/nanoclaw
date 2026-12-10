@@ -63,7 +63,7 @@ export const reassignApproval: McpToolDefinition = {
     const toUserId = args.to_user_id as string | undefined;
 
     const requestId = generateId();
-    writeMessageOut({
+    await writeMessageOut({
       id: requestId,
       kind: 'system',
       content: JSON.stringify({

@@ -3,19 +3,23 @@
  * next available admin, skipping already-notified ones.
  */
 import * as fs from 'fs';
+import * as os from 'os';
+import * as path from 'path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-import type { ChannelAdapter, OutboundMessage } from '../../channels/adapter.js';
+import type { ChannelAdapter } from '../../channels/adapter.js';
 import {
   initChannelAdapters,
   registerChannelAdapter,
   teardownChannelAdapters,
 } from '../../channels/channel-registry.js';
 import { closeDb, createAgentGroup, initTestDb, runMigrations } from '../../db/index.js';
-import { createSession, createPendingApproval, getPendingApproval } from '../../db/sessions.js';
+import { createSession, createPendingApproval, getPendingApproval, getSession } from '../../db/sessions.js';
 import { upsertUser } from '../permissions/db/users.js';
 import { grantRole } from '../permissions/db/user-roles.js';
-import { setDeliveryAdapter } from '../../delivery.js';
+import { getDeliveryAction, setDeliveryAdapter } from '../../delivery.js';
+import { armReasonCapture } from './reason-capture.js';
+import './index.js';
 
 vi.mock('../../container-runner.js', () => ({
   wakeContainer: vi.fn().mockResolvedValue(undefined),
@@ -23,17 +27,29 @@ vi.mock('../../container-runner.js', () => ({
 
 vi.mock('../../config.js', async () => {
   const actual = await vi.importActual('../../config.js');
-  return { ...actual, DATA_DIR: '/tmp/nanoclaw-test-reassign-approval' };
+  return { ...actual, DATA_DIR: path.join(os.tmpdir(), 'nanoclaw-test-reassign-approval') };
 });
 
-const TEST_DIR = '/tmp/nanoclaw-test-reassign-approval';
+const TEST_DIR = path.join(os.tmpdir(), 'nanoclaw-test-reassign-approval');
 
 function now(): string {
   return new Date().toISOString();
 }
 
-async function mountMockAdapter(channelType: string): Promise<{ delivered: OutboundMessage[] }> {
-  const delivered: OutboundMessage[] = [];
+interface DeliveredCall {
+  channelType: string;
+  platformId: string;
+  threadId: string | null;
+  kind: string;
+  content: string;
+  instance?: string;
+}
+
+async function mountMockAdapter(
+  channelType: string,
+  options: { failDelivery?: boolean } = {},
+): Promise<{ delivered: DeliveredCall[] }> {
+  const delivered: DeliveredCall[] = [];
   const adapter: ChannelAdapter = {
     name: channelType,
     channelType,
@@ -43,8 +59,7 @@ async function mountMockAdapter(channelType: string): Promise<{ delivered: Outbo
     isConnected() {
       return true;
     },
-    async deliver(_platformId, _threadId, message) {
-      delivered.push(message);
+    async deliver(_platformId, _threadId, _message) {
       return `msg-${Date.now()}`;
     },
     async setTyping() {},
@@ -58,11 +73,11 @@ async function mountMockAdapter(channelType: string): Promise<{ delivered: Outbo
     onAction: () => {},
   }));
 
-  // Also wire a delivery adapter that calls through to the channel adapter
   setDeliveryAdapter({
-    async deliver(ct, platformId, _threadId, _kind, _content) {
-      await adapter.deliver(platformId, null, { kind: 'text', text: '' } as never);
-      return `pm-${Date.now()}`;
+    async deliver(ct, platformId, threadId, kind, content, _media, instance) {
+      if (options.failDelivery) throw new Error('simulated delivery failure');
+      delivered.push({ channelType: ct, platformId, threadId, kind, content, instance });
+      return `pm-${delivered.length}`;
     },
   });
 
@@ -288,5 +303,272 @@ describe('reassignApproval', () => {
     const result = await reassignApproval({ approvalId: 'appr-5', toUserId: 'telegram:stranger' });
     expect(result.ok).toBe(false);
     expect(result.message).toMatch(/does not have admin privilege/i);
+  });
+
+  it('resolves scoped admins via session.agent_group_id when approval.agent_group_id is null', async () => {
+    await mountMockAdapter('telegram');
+    await upsertUser({ id: 'telegram:scoped1', kind: 'telegram', display_name: null, created_at: now() });
+    await upsertUser({ id: 'telegram:scoped2', kind: 'telegram', display_name: null, created_at: now() });
+    await grantRole({
+      user_id: 'telegram:scoped1',
+      role: 'admin',
+      agent_group_id: 'ag-1',
+      granted_by: null,
+      granted_at: now(),
+    });
+    await grantRole({
+      user_id: 'telegram:scoped2',
+      role: 'admin',
+      agent_group_id: 'ag-1',
+      granted_by: null,
+      granted_at: now(),
+    });
+
+    await createPendingApproval({
+      approval_id: 'appr-scoped',
+      session_id: 'sess-1',
+      agent_group_id: null,
+      request_id: 'appr-scoped',
+      action: 'install_packages',
+      payload: '{}',
+      created_at: now(),
+      title: 'Install jq',
+      question: 'Agent wants to install apt package: jq',
+      options_json: '[]',
+      approver_user_id: 'telegram:scoped1',
+      notified_approver_ids: JSON.stringify(['telegram:scoped1']),
+    });
+
+    const { reassignApproval } = await import('./primitive.js');
+    const autoResult = await reassignApproval({ approvalId: 'appr-scoped' });
+    expect(autoResult.ok).toBe(true);
+    expect(autoResult.message).toContain('telegram:scoped2');
+
+    // Explicit reassignment back to scoped1 also succeeds via session fallback
+    const explicitResult = await reassignApproval({ approvalId: 'appr-scoped', toUserId: 'telegram:scoped1' });
+    expect(explicitResult.ok).toBe(true);
+    expect(explicitResult.message).toContain('telegram:scoped1');
+  });
+
+  it('preserves approval.question on the reassigned card and updates delivery address for reject-with-reason', async () => {
+    const { delivered } = await mountMockAdapter('telegram');
+    await upsertUser({ id: 'telegram:111', kind: 'telegram', display_name: null, created_at: now() });
+    await upsertUser({ id: 'telegram:222', kind: 'telegram', display_name: null, created_at: now() });
+    await grantRole({
+      user_id: 'telegram:111',
+      role: 'admin',
+      agent_group_id: null,
+      granted_by: null,
+      granted_at: now(),
+    });
+    await grantRole({
+      user_id: 'telegram:222',
+      role: 'admin',
+      agent_group_id: null,
+      granted_by: null,
+      granted_at: now(),
+    });
+
+    await createPendingApproval({
+      approval_id: 'appr-body',
+      session_id: 'sess-1',
+      agent_group_id: 'ag-1',
+      request_id: 'appr-body',
+      action: 'install_packages',
+      payload: '{}',
+      created_at: now(),
+      channel_type: 'telegram',
+      platform_id: '111',
+      instance: 'telegram',
+      title: 'Install packages',
+      question: 'Install npm packages: lodash, zod',
+      options_json: '[]',
+      approver_user_id: 'telegram:111',
+      notified_approver_ids: JSON.stringify(['telegram:111']),
+    });
+
+    const { reassignApproval } = await import('./primitive.js');
+    const result = await reassignApproval({ approvalId: 'appr-body' });
+    expect(result.ok).toBe(true);
+    expect(delivered).toHaveLength(1);
+    const card = JSON.parse(delivered[0].content) as { title: string; question: string };
+    expect(card.title).toBe('Install packages');
+    expect(card.question).toContain('Install npm packages: lodash, zod');
+    expect(card.question.startsWith('[Reassigned]')).toBe(true);
+
+    const updated = await getPendingApproval('appr-body');
+    expect(updated?.approver_user_id).toBe('telegram:222');
+    expect(updated?.platform_id).toBe('222');
+    expect(updated?.channel_type).toBe('telegram');
+    expect(updated?.platform_message_id).toBe('pm-1');
+
+    // Reject-with-reason after reassignment must prompt the NEW admin's DM (222), not the original (111)
+    const session = (await getSession('sess-1'))!;
+    const armed = await armReasonCapture(updated!, session, 'telegram:222');
+    expect(armed).toBe(true);
+    expect(delivered).toHaveLength(2);
+    expect(delivered[1].platformId).toBe('222');
+  });
+
+  it('skips approver_user_id when notified_approver_ids is null on legacy rows', async () => {
+    await mountMockAdapter('telegram');
+    await upsertUser({ id: 'telegram:111', kind: 'telegram', display_name: null, created_at: now() });
+    await upsertUser({ id: 'telegram:222', kind: 'telegram', display_name: null, created_at: now() });
+    await grantRole({
+      user_id: 'telegram:111',
+      role: 'admin',
+      agent_group_id: null,
+      granted_by: null,
+      granted_at: now(),
+    });
+    await grantRole({
+      user_id: 'telegram:222',
+      role: 'admin',
+      agent_group_id: null,
+      granted_by: null,
+      granted_at: now(),
+    });
+
+    await createPendingApproval({
+      approval_id: 'appr-legacy',
+      session_id: 'sess-1',
+      agent_group_id: 'ag-1',
+      request_id: 'appr-legacy',
+      action: 'install_packages',
+      payload: '{}',
+      created_at: now(),
+      title: 'Legacy',
+      options_json: '[]',
+      approver_user_id: 'telegram:111',
+      notified_approver_ids: null,
+    });
+
+    const { reassignApproval } = await import('./primitive.js');
+    const result = await reassignApproval({ approvalId: 'appr-legacy' });
+    expect(result.ok).toBe(true);
+    expect(result.message).toContain('telegram:222');
+  });
+
+  it('rolls back DB state when card delivery fails', async () => {
+    await mountMockAdapter('telegram', { failDelivery: true });
+    await upsertUser({ id: 'telegram:111', kind: 'telegram', display_name: null, created_at: now() });
+    await upsertUser({ id: 'telegram:222', kind: 'telegram', display_name: null, created_at: now() });
+    await grantRole({
+      user_id: 'telegram:111',
+      role: 'admin',
+      agent_group_id: null,
+      granted_by: null,
+      granted_at: now(),
+    });
+    await grantRole({
+      user_id: 'telegram:222',
+      role: 'admin',
+      agent_group_id: null,
+      granted_by: null,
+      granted_at: now(),
+    });
+
+    await createPendingApproval({
+      approval_id: 'appr-fail',
+      session_id: 'sess-1',
+      agent_group_id: 'ag-1',
+      request_id: 'appr-fail',
+      action: 'install_packages',
+      payload: '{}',
+      created_at: now(),
+      channel_type: 'telegram',
+      platform_id: '111',
+      platform_message_id: 'pm-orig',
+      title: 'Install',
+      options_json: '[]',
+      approver_user_id: 'telegram:111',
+      notified_approver_ids: JSON.stringify(['telegram:111']),
+    });
+
+    const { reassignApproval } = await import('./primitive.js');
+    const result = await reassignApproval({ approvalId: 'appr-fail' });
+    expect(result.ok).toBe(false);
+    expect(result.message).toMatch(/could not deliver/i);
+
+    const row = await getPendingApproval('appr-fail');
+    expect(row?.approver_user_id).toBe('telegram:111');
+    expect(row?.platform_id).toBe('111');
+    expect(row?.platform_message_id).toBe('pm-orig');
+    expect(JSON.parse(row!.notified_approver_ids!)).toEqual(['telegram:111']);
+  });
+});
+
+describe('reassign_approval delivery action guard', () => {
+  it('blocks cross-group reassignment and fails closed when session_id is null without matching group', async () => {
+    await mountMockAdapter('telegram');
+    await upsertUser({ id: 'telegram:111', kind: 'telegram', display_name: null, created_at: now() });
+    await upsertUser({ id: 'telegram:222', kind: 'telegram', display_name: null, created_at: now() });
+    await grantRole({
+      user_id: 'telegram:111',
+      role: 'admin',
+      agent_group_id: null,
+      granted_by: null,
+      granted_at: now(),
+    });
+    await grantRole({
+      user_id: 'telegram:222',
+      role: 'admin',
+      agent_group_id: null,
+      granted_by: null,
+      granted_at: now(),
+    });
+
+    await createAgentGroup({ id: 'ag-other', name: 'Other', folder: 'other', agent_provider: null, created_at: now() });
+    await createSession({
+      id: 'sess-other',
+      agent_group_id: 'ag-other',
+      messaging_group_id: null,
+      thread_id: null,
+      agent_provider: null,
+      status: 'active',
+      container_status: 'stopped',
+      last_active: now(),
+      created_at: now(),
+    });
+
+    // Approval owned by ag-other
+    await createPendingApproval({
+      approval_id: 'appr-other-group',
+      session_id: 'sess-other',
+      request_id: 'appr-other-group',
+      action: 'install_packages',
+      payload: '{}',
+      created_at: now(),
+      title: 'Other group',
+      options_json: '[]',
+      approver_user_id: 'telegram:111',
+      notified_approver_ids: JSON.stringify(['telegram:111']),
+    });
+
+    // Gateway-like approval with session_id = null and agent_group_id = null
+    await createPendingApproval({
+      approval_id: 'appr-null-session',
+      session_id: null,
+      agent_group_id: null,
+      request_id: 'appr-null-session',
+      action: 'gateway_request',
+      payload: '{}',
+      created_at: now(),
+      title: 'Gateway',
+      options_json: '[]',
+      approver_user_id: 'telegram:111',
+      notified_approver_ids: JSON.stringify(['telegram:111']),
+    });
+
+    const handler = getDeliveryAction('reassign_approval');
+    expect(handler).toBeDefined();
+
+    const sess1 = (await getSession('sess-1'))!;
+
+    await handler!({ action: 'reassign_approval', approval_id: 'appr-other-group' }, sess1);
+    expect((await getPendingApproval('appr-other-group'))?.approver_user_id).toBe('telegram:111');
+
+    await handler!({ action: 'reassign_approval', approval_id: 'appr-null-session' }, sess1);
+    expect((await getPendingApproval('appr-null-session'))?.approver_user_id).toBe('telegram:111');
   });
 });

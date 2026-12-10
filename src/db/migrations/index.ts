@@ -20,7 +20,6 @@ import { moduleApprovalsPendingApprovals } from './module-approvals-pending-appr
 import { moduleApprovalsTitleOptions } from './module-approvals-title-options.js';
 import { migration018 } from './018-approvals-approver-user-id.js';
 import { migration019 } from './019-wiring-threads.js';
-import { migration019 as migration019ApprovalsNotifiedApprovers } from './019-approvals-notified-approvers.js';
 import { migration020 } from './020-container-config-timezone.js';
 import { migration021 } from './021-approval-question.js';
 import { migration022 } from './022-messaging-group-detached.js';
@@ -28,6 +27,7 @@ import { migration023 } from './023-approvals-instance.js';
 import { migration024 } from './024-host-coordination.js';
 import { migration025 } from './025-container-config-speed.js';
 import { migration026 } from './026-pending-question-body.js';
+import { migration027 } from './027-approvals-notified-approvers.js';
 
 interface MigrationBase {
   version: number;
@@ -96,7 +96,7 @@ export const migrations: Migration[] = [
   migration024,
   migration025,
   migration026,
-  migration019ApprovalsNotifiedApprovers,
+  migration027,
 ];
 
 /**

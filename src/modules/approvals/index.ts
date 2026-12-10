@@ -21,6 +21,7 @@
  */
 import { getPendingApproval, getSession } from '../../db/sessions.js';
 import { registerDeliveryAction } from '../../delivery.js';
+import { unguarded } from '../../guard/index.js';
 import { log } from '../../log.js';
 import { registerResponseHandler } from '../../response-registry.js';
 import { notifyAgent, reassignApproval } from './primitive.js';
@@ -44,22 +45,25 @@ registerResponseHandler(handleApprovalsResponse);
 // Delivery action: agent-initiated approval reassignment.
 // The container writes { action: 'reassign_approval', approval_id, to_user_id? }
 // to messages_out. The host picks it up here and re-delivers the card.
-registerDeliveryAction('reassign_approval', async (content, session) => {
-  const approvalId = content.approval_id as string | undefined;
-  if (!approvalId) {
-    await notifyAgent(session, 'reassign_approval failed: approval_id is required.');
-    return;
-  }
+registerDeliveryAction(
+  'reassign_approval',
+  async (content, session) => {
+    const approvalId = content.approval_id as string | undefined;
+    if (!approvalId) {
+      await notifyAgent(session, 'reassign_approval failed: approval_id is required.');
+      return;
+    }
 
-  // Guard: the approval must belong to this session's agent group.
-  const approval = await getPendingApproval(approvalId);
-  if (!approval) {
-    await notifyAgent(session, `reassign_approval failed: approval not found: ${approvalId}`);
-    return;
-  }
-  if (approval.session_id) {
-    const approvalSession = await getSession(approval.session_id);
-    if (!approvalSession || approvalSession.agent_group_id !== session.agent_group_id) {
+    // Guard: the approval must belong to this session's agent group (fail closed).
+    const approval = await getPendingApproval(approvalId);
+    if (!approval) {
+      await notifyAgent(session, `reassign_approval failed: approval not found: ${approvalId}`);
+      return;
+    }
+    const approvalGroupId =
+      approval.agent_group_id ??
+      (approval.session_id ? ((await getSession(approval.session_id))?.agent_group_id ?? null) : null);
+    if (!approvalGroupId || approvalGroupId !== session.agent_group_id) {
       await notifyAgent(
         session,
         `reassign_approval failed: approval ${approvalId} does not belong to this agent group.`,
@@ -67,13 +71,14 @@ registerDeliveryAction('reassign_approval', async (content, session) => {
       log.warn('reassign_approval: cross-group attempt blocked', {
         sessionId: session.id,
         approvalId,
-        approvalAgentGroupId: approvalSession?.agent_group_id,
+        approvalAgentGroupId: approvalGroupId,
       });
       return;
     }
-  }
 
-  const toUserId = content.to_user_id as string | undefined;
-  const result = await reassignApproval({ approvalId, toUserId, agentGroupId: session.agent_group_id });
-  await notifyAgent(session, result.message);
-});
+    const toUserId = content.to_user_id as string | undefined;
+    const result = await reassignApproval({ approvalId, toUserId, agentGroupId: session.agent_group_id });
+    await notifyAgent(session, result.message);
+  },
+  unguarded('re-delivers an existing approval card to another eligible admin; enforces same-group ownership'),
+);

@@ -6,8 +6,8 @@ import type { Migration } from './index.js';
  * reassign flow to skip already-notified approvers when picking the next one.
  * NULL on rows created before this migration; treated as an empty list.
  */
-export const migration019: Migration = {
-  version: 19,
+export const migration027: Migration = {
+  version: 27,
   name: 'approvals-notified-approvers',
   async up(db) {
     await db.exec(`ALTER TABLE pending_approvals ADD COLUMN notified_approver_ids TEXT;`);

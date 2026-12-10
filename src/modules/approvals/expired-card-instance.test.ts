@@ -66,6 +66,7 @@ async function seedPending(overrides: Partial<PendingApproval> = {}): Promise<Pe
     question: 'Allow this request?',
     options_json: '[]',
     approver_user_id: null,
+    notified_approver_ids: null,
     ...overrides,
   };
   await createPendingApproval(row);

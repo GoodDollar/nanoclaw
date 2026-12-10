@@ -295,25 +295,46 @@ export async function transitionPendingApprovalStatus(
   return result.changes > 0;
 }
 
-export async function updateApprovalNotifiedApprovers(approvalId: string, notifiedIds: string[]): Promise<void> {
-  await getDb().run(
-    'UPDATE pending_approvals SET notified_approver_ids = ? WHERE approval_id = ?',
-    JSON.stringify(notifiedIds),
-    approvalId,
-  );
+export interface ApprovalDeliveryUpdate {
+  approverUserId: string | null;
+  notifiedApproverIds: string | null;
+  channelType: string | null;
+  platformId: string | null;
+  instance: string | null;
+  platformMessageId: string | null;
 }
 
+/**
+ * Atomically reassign a pending approval's target approver and delivery
+ * address. Fails (returns false) if the row is no longer `pending` or its
+ * `notified_approver_ids` changed concurrently.
+ */
 export async function updateApprovalApprover(
   approvalId: string,
-  approverUserId: string,
-  notifiedIds: string[],
-): Promise<void> {
-  await getDb().run(
-    'UPDATE pending_approvals SET approver_user_id = ?, notified_approver_ids = ? WHERE approval_id = ?',
-    approverUserId,
-    JSON.stringify(notifiedIds),
+  update: ApprovalDeliveryUpdate,
+  expectedNotifiedApproverIds: string | null,
+): Promise<boolean> {
+  const result = await getDb().run(
+    `UPDATE pending_approvals
+        SET approver_user_id = ?,
+            notified_approver_ids = ?,
+            channel_type = ?,
+            platform_id = ?,
+            instance = ?,
+            platform_message_id = ?
+      WHERE approval_id = ?
+        AND status = 'pending'
+        AND COALESCE(notified_approver_ids, '') = ?`,
+    update.approverUserId,
+    update.notifiedApproverIds,
+    update.channelType,
+    update.platformId,
+    update.instance,
+    update.platformMessageId,
     approvalId,
+    expectedNotifiedApproverIds ?? '',
   );
+  return result.changes > 0;
 }
 
 /**
