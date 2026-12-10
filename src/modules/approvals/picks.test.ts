@@ -146,25 +146,6 @@ describe('pickApprovalDelivery', () => {
     expect(await pickApprovalDelivery(['telegram:111'], 'telegram')).toBeNull();
   });
 
-  it('skips excluded user IDs', async () => {
-    await mountMockAdapter('telegram');
-    await seedUser('telegram:111', 'telegram');
-    await seedUser('telegram:222', 'telegram');
-
-    const result = await pickApprovalDelivery(['telegram:111', 'telegram:222'], 'telegram', undefined, [
-      'telegram:111',
-    ]);
-    expect(result?.userId).toBe('telegram:222');
-  });
-
-  it('returns null when all approvers are excluded', async () => {
-    await mountMockAdapter('telegram');
-    await seedUser('telegram:111', 'telegram');
-
-    const result = await pickApprovalDelivery(['telegram:111'], 'telegram', undefined, ['telegram:111']);
-    expect(result).toBeNull();
-  });
-
   it('resolves a named origin through its own bot instead of a cached sibling', async () => {
     const primary = await mountMockAdapter('slack', async (handle) => `D-primary-${handle}`);
     const secondary = await mountMockAdapter('slack', async (handle) => `D-secondary-${handle}`, 'slack-secondary');

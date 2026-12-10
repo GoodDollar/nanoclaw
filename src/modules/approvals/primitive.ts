@@ -28,27 +28,13 @@ import {
   type RawOption,
 } from '../../channels/ask-question.js';
 import { getMessagingGroup } from '../../db/messaging-groups.js';
-import {
-  bindPendingApprovalMessage,
-  createPendingApproval,
-  deletePendingApproval,
-  getPendingApproval,
-  getSession,
-  updateApprovalApprover,
-} from '../../db/sessions.js';
+import { createPendingApproval, deletePendingApproval, getSession } from '../../db/sessions.js';
 import { getDeliveryAdapter } from '../../delivery.js';
 import { requestWake } from '../../request-wake.js';
 import { log } from '../../log.js';
 import { writeSessionMessage } from '../../session-manager.js';
 import type { MessagingGroup, PendingApproval, Session } from '../../types.js';
-import {
-  getAdminsOfAgentGroup,
-  getGlobalAdmins,
-  getOwners,
-  hasAdminPrivilege,
-  isGlobalAdmin,
-  isOwner,
-} from '../permissions/db/user-roles.js';
+import { getAdminsOfAgentGroup, getGlobalAdmins, getOwners } from '../permissions/db/user-roles.js';
 import { ensureUserDm } from '../permissions/user-dm.js';
 
 /**
@@ -181,27 +167,20 @@ export async function pickApprover(agentGroupId: string | null): Promise<string[
  * Tie-break: prefer approvers reachable on the same channel kind as the
  * origin; else first in list. A same-channel origin resolves through its
  * exact adapter instance.
- *
- * @param originInstance - Adapter instance to resolve same-channel DMs through.
- * @param exclude - User IDs to skip (already notified). Defaults to [].
  */
 export async function pickApprovalDelivery(
   approvers: string[],
   originChannelType: string,
   originInstance?: string,
-  exclude: string[] = [],
 ): Promise<{ userId: string; messagingGroup: MessagingGroup } | null> {
-  const excludeSet = new Set(exclude);
-  const candidates = approvers.filter((id) => !excludeSet.has(id));
-
   if (originChannelType) {
-    for (const userId of candidates) {
+    for (const userId of approvers) {
       if (channelTypeOf(userId) !== originChannelType) continue;
       const mg = await ensureUserDm(userId, originInstance === undefined ? undefined : { instance: originInstance });
       if (mg) return { userId, messagingGroup: mg };
     }
   }
-  for (const userId of candidates) {
+  for (const userId of approvers) {
     if (originChannelType && channelTypeOf(userId) === originChannelType) continue;
     const mg = await ensureUserDm(userId);
     if (mg) return { userId, messagingGroup: mg };
@@ -290,10 +269,9 @@ export async function requestApproval(opts: RequestApprovalOptions): Promise<voi
   await createPendingApproval({
     approval_id: approvalId,
     session_id: session.id,
-    agent_group_id: session.agent_group_id,
     request_id: approvalId,
     action,
-    payload: JSON.stringify(approverUserId ? { ...payload, pinnedApprover: true } : payload),
+    payload: JSON.stringify(payload),
     created_at: new Date().toISOString(),
     channel_type: target.messagingGroup.channel_type,
     platform_id: target.messagingGroup.platform_id,
@@ -304,7 +282,6 @@ export async function requestApproval(opts: RequestApprovalOptions): Promise<voi
     // The DM'd approver is the identity this card was routed to; recording it
     // makes resolution exact — only that user may decide the row.
     approver_user_id: approverUserId ?? target.userId ?? null,
-    notified_approver_ids: JSON.stringify([target.userId]),
   });
 
   const adapter = getDeliveryAdapter();
@@ -341,208 +318,4 @@ export async function requestApproval(opts: RequestApprovalOptions): Promise<voi
   }
 
   log.info('Approval requested', { action, approvalId, agentName, approver: target.userId });
-}
-
-// ── Reassign API ──
-
-export interface ReassignApprovalOptions {
-  approvalId: string;
-  /** When provided, deliver to this specific user instead of auto-picking the next eligible admin. */
-  toUserId?: string;
-  /** Agent group requesting the reassignment (for logging only). */
-  agentGroupId?: string | null;
-}
-
-export interface ReassignApprovalResult {
-  ok: boolean;
-  message: string;
-}
-
-const inFlightReassignments = new Map<string, Promise<unknown>>();
-
-function parseApprovalPayload(raw: string): Record<string, unknown> {
-  try {
-    const parsed = JSON.parse(raw);
-    return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? (parsed as Record<string, unknown>) : {};
-  } catch (err) {
-    if (!(err instanceof SyntaxError)) throw err;
-    return {};
-  }
-}
-
-/**
- * Re-deliver a pending approval card to another eligible admin.
- * Serialized per approvalId so overlapping calls cannot interleave claims,
- * deliveries, message bindings, or rollbacks.
- */
-export async function reassignApproval(opts: ReassignApprovalOptions): Promise<ReassignApprovalResult> {
-  const prev = inFlightReassignments.get(opts.approvalId) ?? Promise.resolve();
-  const run = prev.then(
-    () => reassignApprovalInner(opts),
-    () => reassignApprovalInner(opts),
-  );
-  inFlightReassignments.set(opts.approvalId, run);
-  try {
-    return await run;
-  } finally {
-    if (inFlightReassignments.get(opts.approvalId) === run) {
-      inFlightReassignments.delete(opts.approvalId);
-    }
-  }
-}
-
-async function reassignApprovalInner(opts: ReassignApprovalOptions): Promise<ReassignApprovalResult> {
-  const { approvalId, toUserId, agentGroupId } = opts;
-  const approval = await getPendingApproval(approvalId);
-  if (!approval) return { ok: false, message: `Approval not found: ${approvalId}` };
-  if (approval.status !== 'pending')
-    return { ok: false, message: `Approval ${approvalId} is already ${approval.status}` };
-
-  const parsedPayload = parseApprovalPayload(approval.payload);
-  const isPolicyPinned = approval.action === 'a2a_message_gate' || parsedPayload.pinnedApprover === true;
-  if (isPolicyPinned && (!toUserId || toUserId !== approval.approver_user_id)) {
-    return {
-      ok: false,
-      message: `Approval ${approvalId} is bound to policy approver ${approval.approver_user_id ?? '(unknown)'} and cannot be reassigned to another admin.`,
-    };
-  }
-
-  const resolvedGroupId =
-    approval.agent_group_id ??
-    (approval.session_id ? ((await getSession(approval.session_id))?.agent_group_id ?? null) : null);
-
-  let parsedNotified: string[] = [];
-  if (approval.notified_approver_ids) {
-    try {
-      const raw = JSON.parse(approval.notified_approver_ids);
-      if (Array.isArray(raw)) parsedNotified = raw.filter((v): v is string => typeof v === 'string');
-    } catch (err) {
-      if (!(err instanceof SyntaxError)) throw err;
-      parsedNotified = [];
-    }
-  }
-  const alreadyNotified =
-    approval.approver_user_id && !parsedNotified.includes(approval.approver_user_id)
-      ? [...parsedNotified, approval.approver_user_id]
-      : parsedNotified;
-
-  let targetUserId: string;
-  let messagingGroup: MessagingGroup;
-
-  if (toUserId) {
-    const isEligible =
-      isPolicyPinned && toUserId === approval.approver_user_id
-        ? true
-        : resolvedGroupId
-          ? await hasAdminPrivilege(toUserId, resolvedGroupId)
-          : (await isOwner(toUserId)) || (await isGlobalAdmin(toUserId));
-    if (!isEligible) return { ok: false, message: `User ${toUserId} does not have admin privilege for this approval.` };
-
-    const sameChannelInstance =
-      approval.instance && approval.channel_type && channelTypeOf(toUserId) === approval.channel_type
-        ? { instance: approval.instance }
-        : undefined;
-    const dm = await ensureUserDm(toUserId, sameChannelInstance);
-    if (!dm) return { ok: false, message: `No DM channel found for ${toUserId}.` };
-    targetUserId = toUserId;
-    messagingGroup = dm;
-  } else {
-    const approvers = await pickApprover(resolvedGroupId);
-    if (approvers.length === 0) return { ok: false, message: 'No owner or admin configured to approve.' };
-
-    const originChannelType = approval.channel_type ?? '';
-    const target = await pickApprovalDelivery(
-      approvers,
-      originChannelType,
-      approval.instance ?? undefined,
-      alreadyNotified,
-    );
-    if (!target) {
-      return {
-        ok: false,
-        message: `No reachable admin remaining. Already notified: ${alreadyNotified.join(', ') || '(none)'}`,
-      };
-    }
-    targetUserId = target.userId;
-    messagingGroup = target.messagingGroup;
-  }
-
-  const adapter = getDeliveryAdapter();
-  if (!adapter) return { ok: false, message: 'No delivery adapter available.' };
-
-  let options: RawOption[] = [];
-  try {
-    options = JSON.parse(approval.options_json) as RawOption[];
-  } catch (err) {
-    if (!(err instanceof SyntaxError)) throw err;
-    options = APPROVAL_OPTIONS;
-  }
-
-  const question = approval.question
-    ? approval.question.startsWith('[Reassigned]')
-      ? approval.question
-      : `[Reassigned]\n\n${approval.question}`
-    : `[Reassigned] ${approval.title}`;
-
-  const requirePresentation = parsedPayload.requirePresentation === true;
-
-  const updatedNotifiedJson = JSON.stringify([...new Set([...alreadyNotified, targetUserId])]);
-  const claimed = await updateApprovalApprover(
-    approvalId,
-    {
-      approverUserId: targetUserId,
-      notifiedApproverIds: updatedNotifiedJson,
-      channelType: messagingGroup.channel_type,
-      platformId: messagingGroup.platform_id,
-      instance: messagingGroup.instance ?? null,
-      platformMessageId: null,
-    },
-    approval.approver_user_id,
-    approval.notified_approver_ids,
-  );
-  if (!claimed) {
-    return { ok: false, message: `Approval ${approvalId} changed concurrently and could not be reassigned.` };
-  }
-
-  try {
-    const platformMessageId = await adapter.deliver(
-      messagingGroup.channel_type,
-      messagingGroup.platform_id,
-      null,
-      'chat-sdk',
-      JSON.stringify({
-        type: 'ask_question',
-        ...(requirePresentation ? { requirePresentation: true } : {}),
-        questionId: approvalId,
-        title: approval.title,
-        question,
-        options,
-      }),
-      undefined,
-      messagingGroup.instance,
-    );
-    if (platformMessageId) {
-      await bindPendingApprovalMessage(approvalId, platformMessageId, targetUserId);
-    }
-    // eslint-disable-next-line no-catch-all/no-catch-all -- channel delivery adapters throw heterogeneous transport errors; roll back and return a clean result
-  } catch (err) {
-    log.error('Failed to deliver reassigned approval card', { approvalId, targetUserId, err });
-    await updateApprovalApprover(
-      approvalId,
-      {
-        approverUserId: approval.approver_user_id,
-        notifiedApproverIds: approval.notified_approver_ids,
-        channelType: approval.channel_type,
-        platformId: approval.platform_id,
-        instance: approval.instance,
-        platformMessageId: approval.platform_message_id,
-      },
-      targetUserId,
-      updatedNotifiedJson,
-    );
-    return { ok: false, message: `Could not deliver approval card to ${targetUserId}.` };
-  }
-
-  log.info('Approval reassigned', { approvalId, targetUserId, agentGroupId });
-  return { ok: true, message: `Approval ${approvalId} reassigned to ${targetUserId}.` };
 }

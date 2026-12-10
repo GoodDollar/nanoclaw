@@ -70,15 +70,4 @@ describe('approvals CLI status enum', () => {
     if (!resp.ok) throw new Error(resp.error.message);
     expect(String(resp.data)).toContain('values: pending | approved | rejected | expired | awaiting_reason');
   });
-
-  it('approvals-reassign validates unknown approval id via CLI dispatch', async () => {
-    const resp = await dispatch(
-      { id: 'req-3', command: 'approvals-reassign', args: { id: 'missing-approval' } },
-      { caller: 'host' },
-    );
-    expect(resp.ok).toBe(false);
-    if (!resp.ok) {
-      expect(resp.error.message).toMatch(/not found/i);
-    }
-  });
 });

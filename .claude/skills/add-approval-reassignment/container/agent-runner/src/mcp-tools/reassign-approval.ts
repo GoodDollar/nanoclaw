@@ -3,14 +3,8 @@
  *
  * Lets the agent ask the host to re-send a pending approval card to the
  * next available admin (skipping anyone already notified), or to a specific
- * admin. Fire-and-forget: the tool writes a system action to messages_out
- * and the host processes it via the registered `reassign_approval` delivery
- * action.
- *
- * Use when:
- *   - The admin who received the original card is unavailable.
- *   - You want to route the approval to a specific admin.
- *   - You received a "no response" notification and want to escalate.
+ * admin. Fire-and-forget: writes a system action to messages_out and the host
+ * processes it via the registered `reassign_approval` delivery action.
  */
 import { writeMessageOut } from '../db/messages-out.js';
 import { registerTools } from './server.js';

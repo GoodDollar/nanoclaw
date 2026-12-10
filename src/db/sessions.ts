@@ -252,11 +252,11 @@ export async function createPendingApproval(
     `INSERT INTO pending_approvals
          (approval_id, session_id, request_id, action, payload, created_at,
           agent_group_id, channel_type, platform_id, instance, platform_message_id, expires_at, status,
-          title, question, options_json, approver_user_id, notified_approver_ids)
+          title, question, options_json, approver_user_id)
        VALUES
          (@approval_id, @session_id, @request_id, @action, @payload, @created_at,
           @agent_group_id, @channel_type, @platform_id, @instance, @platform_message_id, @expires_at, @status,
-          @title, @question, @options_json, @approver_user_id, @notified_approver_ids)
+          @title, @question, @options_json, @approver_user_id)
        ON CONFLICT (approval_id) DO NOTHING`,
     {
       session_id: null,
@@ -269,7 +269,6 @@ export async function createPendingApproval(
       status: 'pending',
       question: '',
       approver_user_id: null,
-      notified_approver_ids: null,
       ...pa,
     },
   );
@@ -293,63 +292,6 @@ export async function transitionPendingApprovalStatus(
     expected,
   );
   return result.changes > 0;
-}
-
-export interface ApprovalDeliveryUpdate {
-  approverUserId: string | null;
-  notifiedApproverIds: string | null;
-  channelType: string | null;
-  platformId: string | null;
-  instance: string | null;
-  platformMessageId: string | null;
-}
-
-/**
- * Atomically reassign a pending approval's target approver and delivery
- * address. Fails (returns false) if the row is no longer `pending` or its
- * `notified_approver_ids` changed concurrently.
- */
-export async function updateApprovalApprover(
-  approvalId: string,
-  update: ApprovalDeliveryUpdate,
-  expectedApproverUserId: string | null,
-  expectedNotifiedApproverIds: string | null,
-): Promise<boolean> {
-  const result = await getDb().run(
-    `UPDATE pending_approvals
-        SET approver_user_id = ?,
-            notified_approver_ids = ?,
-            channel_type = ?,
-            platform_id = ?,
-            instance = ?,
-            platform_message_id = ?
-      WHERE approval_id = ?
-        AND status = 'pending'
-        AND COALESCE(approver_user_id, '') = ?
-        AND COALESCE(notified_approver_ids, '') = ?`,
-    update.approverUserId,
-    update.notifiedApproverIds,
-    update.channelType,
-    update.platformId,
-    update.instance,
-    update.platformMessageId,
-    approvalId,
-    expectedApproverUserId ?? '',
-    expectedNotifiedApproverIds ?? '',
-  );
-  return result.changes > 0;
-}
-
-export async function getPendingApprovalsForAgentGroup(agentGroupId: string): Promise<PendingApproval[]> {
-  return getDb().all<PendingApproval>(
-    `SELECT pa.*
-       FROM pending_approvals pa
-       LEFT JOIN sessions s ON s.id = pa.session_id
-      WHERE pa.status = 'pending'
-        AND COALESCE(pa.agent_group_id, s.agent_group_id) = ?
-      ORDER BY pa.created_at DESC`,
-    agentGroupId,
-  );
 }
 
 /**
@@ -442,24 +384,10 @@ export async function getAskQuestionRender(id: string): Promise<
 }
 
 /** Bind the delivered platform card after its approval row is durable. */
-export async function bindPendingApprovalMessage(
-  approvalId: string,
-  messageId: string,
-  expectedApproverUserId?: string,
-): Promise<boolean> {
-  if (expectedApproverUserId !== undefined) {
-    const result = await getDb().run(
-      "UPDATE pending_approvals SET platform_message_id = ? WHERE approval_id = ? AND status = 'pending' AND approver_user_id = ?",
-      messageId,
-      approvalId,
-      expectedApproverUserId,
-    );
-    return result.changes > 0;
-  }
-  const result = await getDb().run(
+export async function bindPendingApprovalMessage(approvalId: string, messageId: string): Promise<void> {
+  await getDb().run(
     'UPDATE pending_approvals SET platform_message_id = ? WHERE approval_id = ?',
     messageId,
     approvalId,
   );
-  return result.changes > 0;
 }

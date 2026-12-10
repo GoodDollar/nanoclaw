@@ -110,7 +110,6 @@ async function seedRow(overrides: Partial<PendingApproval> = {}): Promise<Pendin
     question: 'Allow this request?',
     options_json: '[]',
     approver_user_id: 'telegram:admin',
-    notified_approver_ids: null,
     ...overrides,
   };
   await createPendingApproval(row);
