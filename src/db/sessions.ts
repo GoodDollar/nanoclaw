@@ -312,6 +312,7 @@ export interface ApprovalDeliveryUpdate {
 export async function updateApprovalApprover(
   approvalId: string,
   update: ApprovalDeliveryUpdate,
+  expectedApproverUserId: string | null,
   expectedNotifiedApproverIds: string | null,
 ): Promise<boolean> {
   const result = await getDb().run(
@@ -324,6 +325,7 @@ export async function updateApprovalApprover(
             platform_message_id = ?
       WHERE approval_id = ?
         AND status = 'pending'
+        AND COALESCE(approver_user_id, '') = ?
         AND COALESCE(notified_approver_ids, '') = ?`,
     update.approverUserId,
     update.notifiedApproverIds,
@@ -332,9 +334,22 @@ export async function updateApprovalApprover(
     update.instance,
     update.platformMessageId,
     approvalId,
+    expectedApproverUserId ?? '',
     expectedNotifiedApproverIds ?? '',
   );
   return result.changes > 0;
+}
+
+export async function getPendingApprovalsForAgentGroup(agentGroupId: string): Promise<PendingApproval[]> {
+  return getDb().all<PendingApproval>(
+    `SELECT pa.*
+       FROM pending_approvals pa
+       LEFT JOIN sessions s ON s.id = pa.session_id
+      WHERE pa.status = 'pending'
+        AND COALESCE(pa.agent_group_id, s.agent_group_id) = ?
+      ORDER BY pa.created_at DESC`,
+    agentGroupId,
+  );
 }
 
 /**
@@ -427,10 +442,24 @@ export async function getAskQuestionRender(id: string): Promise<
 }
 
 /** Bind the delivered platform card after its approval row is durable. */
-export async function bindPendingApprovalMessage(approvalId: string, messageId: string): Promise<void> {
-  await getDb().run(
+export async function bindPendingApprovalMessage(
+  approvalId: string,
+  messageId: string,
+  expectedApproverUserId?: string,
+): Promise<boolean> {
+  if (expectedApproverUserId !== undefined) {
+    const result = await getDb().run(
+      "UPDATE pending_approvals SET platform_message_id = ? WHERE approval_id = ? AND status = 'pending' AND approver_user_id = ?",
+      messageId,
+      approvalId,
+      expectedApproverUserId,
+    );
+    return result.changes > 0;
+  }
+  const result = await getDb().run(
     'UPDATE pending_approvals SET platform_message_id = ? WHERE approval_id = ?',
     messageId,
     approvalId,
   );
+  return result.changes > 0;
 }

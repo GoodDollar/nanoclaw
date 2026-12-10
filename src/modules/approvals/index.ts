@@ -19,7 +19,7 @@
  * `src/modules/self-mod/` in PR #7 — they now register delivery actions
  * + approval handlers via this module's public API.
  */
-import { getPendingApproval, getSession } from '../../db/sessions.js';
+import { getPendingApproval, getPendingApprovalsForAgentGroup, getSession } from '../../db/sessions.js';
 import { registerDeliveryAction } from '../../delivery.js';
 import { unguarded } from '../../guard/index.js';
 import { log } from '../../log.js';
@@ -48,10 +48,25 @@ registerResponseHandler(handleApprovalsResponse);
 registerDeliveryAction(
   'reassign_approval',
   async (content, session) => {
-    const approvalId = content.approval_id as string | undefined;
+    let approvalId =
+      typeof content.approval_id === 'string' && content.approval_id.trim() ? content.approval_id.trim() : undefined;
     if (!approvalId) {
-      await notifyAgent(session, 'reassign_approval failed: approval_id is required.');
-      return;
+      const pending = await getPendingApprovalsForAgentGroup(session.agent_group_id);
+      const sessionPending = pending.filter((a) => a.session_id === session.id);
+      const candidates = sessionPending.length > 0 ? sessionPending : pending;
+      if (candidates.length === 0) {
+        await notifyAgent(session, 'reassign_approval failed: no pending approvals found for this agent group.');
+        return;
+      }
+      if (candidates.length > 1) {
+        const list = candidates.map((a) => `- ${a.approval_id}: ${a.title}`).join('\n');
+        await notifyAgent(
+          session,
+          `reassign_approval failed: multiple pending approvals found. Specify approval_id:\n${list}`,
+        );
+        return;
+      }
+      approvalId = candidates[0].approval_id;
     }
 
     // Guard: the approval must belong to this session's agent group (fail closed).

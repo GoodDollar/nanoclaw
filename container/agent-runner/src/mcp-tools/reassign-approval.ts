@@ -28,10 +28,6 @@ function ok(text: string) {
   return { content: [{ type: 'text' as const, text }] };
 }
 
-function err(text: string) {
-  return { content: [{ type: 'text' as const, text: `Error: ${text}` }], isError: true };
-}
-
 export const reassignApproval: McpToolDefinition = {
   tool: {
     name: 'reassign_approval',
@@ -44,7 +40,8 @@ export const reassignApproval: McpToolDefinition = {
       properties: {
         approval_id: {
           type: 'string',
-          description: 'The approval ID to reassign (from the original approval request).',
+          description:
+            "Optional: approval ID to reassign. If omitted, the host auto-selects this session/group's pending approval (or lists the pending approval IDs if multiple exist).",
         },
         to_user_id: {
           type: 'string',
@@ -53,14 +50,13 @@ export const reassignApproval: McpToolDefinition = {
             'If omitted, the host auto-picks the next eligible admin who has not yet been notified.',
         },
       },
-      required: ['approval_id'],
+      required: [],
     },
   },
   async handler(args) {
-    const approvalId = args.approval_id as string | undefined;
-    if (!approvalId) return err('approval_id is required');
-
-    const toUserId = args.to_user_id as string | undefined;
+    const approvalId =
+      typeof args.approval_id === 'string' && args.approval_id.trim() ? args.approval_id.trim() : undefined;
+    const toUserId = typeof args.to_user_id === 'string' && args.to_user_id.trim() ? args.to_user_id.trim() : undefined;
 
     const requestId = generateId();
     await writeMessageOut({
@@ -68,14 +64,14 @@ export const reassignApproval: McpToolDefinition = {
       kind: 'system',
       content: JSON.stringify({
         action: 'reassign_approval',
-        approval_id: approvalId,
+        ...(approvalId ? { approval_id: approvalId } : {}),
         ...(toUserId ? { to_user_id: toUserId } : {}),
       }),
     });
 
-    log(`reassign_approval: ${requestId} → approvalId=${approvalId}${toUserId ? ` to=${toUserId}` : ''}`);
+    log(`reassign_approval: ${requestId} → approvalId=${approvalId ?? '(auto)'}${toUserId ? ` to=${toUserId}` : ''}`);
     return ok(
-      `Reassignment request submitted for approval ${approvalId}. ` +
+      `Reassignment request submitted${approvalId ? ` for approval ${approvalId}` : ''}. ` +
         `You will be notified when the card has been re-delivered${toUserId ? ` to ${toUserId}` : ''}.`,
     );
   },

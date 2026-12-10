@@ -293,7 +293,7 @@ export async function requestApproval(opts: RequestApprovalOptions): Promise<voi
     agent_group_id: session.agent_group_id,
     request_id: approvalId,
     action,
-    payload: JSON.stringify(payload),
+    payload: JSON.stringify(approverUserId ? { ...payload, pinnedApprover: true } : payload),
     created_at: new Date().toISOString(),
     channel_type: target.messagingGroup.channel_type,
     platform_id: target.messagingGroup.platform_id,
@@ -358,15 +358,54 @@ export interface ReassignApprovalResult {
   message: string;
 }
 
+const inFlightReassignments = new Map<string, Promise<unknown>>();
+
+function parseApprovalPayload(raw: string): Record<string, unknown> {
+  try {
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? (parsed as Record<string, unknown>) : {};
+  } catch (err) {
+    if (!(err instanceof SyntaxError)) throw err;
+    return {};
+  }
+}
+
 /**
  * Re-deliver a pending approval card to another eligible admin.
+ * Serialized per approvalId so overlapping calls cannot interleave claims,
+ * deliveries, message bindings, or rollbacks.
  */
 export async function reassignApproval(opts: ReassignApprovalOptions): Promise<ReassignApprovalResult> {
+  const prev = inFlightReassignments.get(opts.approvalId) ?? Promise.resolve();
+  const run = prev.then(
+    () => reassignApprovalInner(opts),
+    () => reassignApprovalInner(opts),
+  );
+  inFlightReassignments.set(opts.approvalId, run);
+  try {
+    return await run;
+  } finally {
+    if (inFlightReassignments.get(opts.approvalId) === run) {
+      inFlightReassignments.delete(opts.approvalId);
+    }
+  }
+}
+
+async function reassignApprovalInner(opts: ReassignApprovalOptions): Promise<ReassignApprovalResult> {
   const { approvalId, toUserId, agentGroupId } = opts;
   const approval = await getPendingApproval(approvalId);
   if (!approval) return { ok: false, message: `Approval not found: ${approvalId}` };
   if (approval.status !== 'pending')
     return { ok: false, message: `Approval ${approvalId} is already ${approval.status}` };
+
+  const parsedPayload = parseApprovalPayload(approval.payload);
+  const isPolicyPinned = approval.action === 'a2a_message_gate' || parsedPayload.pinnedApprover === true;
+  if (isPolicyPinned && (!toUserId || toUserId !== approval.approver_user_id)) {
+    return {
+      ok: false,
+      message: `Approval ${approvalId} is bound to policy approver ${approval.approver_user_id ?? '(unknown)'} and cannot be reassigned to another admin.`,
+    };
+  }
 
   const resolvedGroupId =
     approval.agent_group_id ??
@@ -391,9 +430,12 @@ export async function reassignApproval(opts: ReassignApprovalOptions): Promise<R
   let messagingGroup: MessagingGroup;
 
   if (toUserId) {
-    const isEligible = resolvedGroupId
-      ? await hasAdminPrivilege(toUserId, resolvedGroupId)
-      : (await isOwner(toUserId)) || (await isGlobalAdmin(toUserId));
+    const isEligible =
+      isPolicyPinned && toUserId === approval.approver_user_id
+        ? true
+        : resolvedGroupId
+          ? await hasAdminPrivilege(toUserId, resolvedGroupId)
+          : (await isOwner(toUserId)) || (await isGlobalAdmin(toUserId));
     if (!isEligible) return { ok: false, message: `User ${toUserId} does not have admin privilege for this approval.` };
 
     const sameChannelInstance =
@@ -442,6 +484,8 @@ export async function reassignApproval(opts: ReassignApprovalOptions): Promise<R
       : `[Reassigned]\n\n${approval.question}`
     : `[Reassigned] ${approval.title}`;
 
+  const requirePresentation = parsedPayload.requirePresentation === true;
+
   const updatedNotifiedJson = JSON.stringify([...new Set([...alreadyNotified, targetUserId])]);
   const claimed = await updateApprovalApprover(
     approvalId,
@@ -453,6 +497,7 @@ export async function reassignApproval(opts: ReassignApprovalOptions): Promise<R
       instance: messagingGroup.instance ?? null,
       platformMessageId: null,
     },
+    approval.approver_user_id,
     approval.notified_approver_ids,
   );
   if (!claimed) {
@@ -467,6 +512,7 @@ export async function reassignApproval(opts: ReassignApprovalOptions): Promise<R
       'chat-sdk',
       JSON.stringify({
         type: 'ask_question',
+        ...(requirePresentation ? { requirePresentation: true } : {}),
         questionId: approvalId,
         title: approval.title,
         question,
@@ -476,7 +522,7 @@ export async function reassignApproval(opts: ReassignApprovalOptions): Promise<R
       messagingGroup.instance,
     );
     if (platformMessageId) {
-      await bindPendingApprovalMessage(approvalId, platformMessageId);
+      await bindPendingApprovalMessage(approvalId, platformMessageId, targetUserId);
     }
     // eslint-disable-next-line no-catch-all/no-catch-all -- channel delivery adapters throw heterogeneous transport errors; roll back and return a clean result
   } catch (err) {
@@ -491,6 +537,7 @@ export async function reassignApproval(opts: ReassignApprovalOptions): Promise<R
         instance: approval.instance,
         platformMessageId: approval.platform_message_id,
       },
+      targetUserId,
       updatedNotifiedJson,
     );
     return { ok: false, message: `Could not deliver approval card to ${targetUserId}.` };

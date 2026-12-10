@@ -500,6 +500,8 @@ async function processGatewayRequest(
         audit: request.audit ?? {},
         threadId: request.delivery?.threadId ?? null,
         requestBinding: requestBinding(request),
+        pinnedApprover: Boolean(request.approverUserId),
+        requirePresentation: Boolean(request.displayFields),
       }),
       created_at: new Date().toISOString(),
       agent_group_id: request.agentGroupId,
