@@ -5,16 +5,26 @@
  *   3. Host delivery action (`reassign_approval`) for container MCP calls
  */
 import { normalizeArgs } from '../../cli/args.js';
+import { getResource, validateArgs, type ColumnDef, type CustomOperation } from '../../cli/crud.js';
+import { renderVerbHelp } from '../../cli/help-render.js';
 import { register } from '../../cli/registry.js';
+// Ensure the `approvals` ResourceDef exists before attaching the `reassign` customOperation.
+import '../../cli/resources/approvals.js';
 import { registerMigration } from '../../db/migrations/index.js';
 import { getPendingApproval, getSession } from '../../db/sessions.js';
 import { registerDeliveryAction } from '../../delivery.js';
 import { unguarded } from '../../guard/index.js';
 import { log } from '../../log.js';
-import { notifyAgent } from '../approvals/primitive.js';
-import { getPendingApprovalsForAgentGroup, reassignApproval } from './reassign.js';
+import { notifyAgent, registerApprovalResolvedHandler } from '../approvals/primitive.js';
+import { clearNotifiedApprovers, getPendingApprovalsForAgentGroup, reassignApproval } from './reassign.js';
 
-export { getNotifiedApprovers, getPendingApprovalsForAgentGroup, reassignApproval } from './reassign.js';
+export {
+  clearNotifiedApprovers,
+  getNotifiedApprovers,
+  getPendingApprovalsForAgentGroup,
+  isReassignableApproval,
+  reassignApproval,
+} from './reassign.js';
 export type { ReassignApprovalOptions, ReassignApprovalResult } from './reassign.js';
 
 registerMigration({
@@ -32,25 +42,56 @@ registerMigration({
   },
 });
 
+registerApprovalResolvedHandler(async ({ approval }) => {
+  await clearNotifiedApprovers(approval.approval_id);
+});
+
+const REASSIGN_ARGS: ColumnDef[] = [
+  { name: 'id', type: 'string', description: 'Approval ID to reassign.', required: true },
+  {
+    name: 'to',
+    type: 'string',
+    description: 'Specific admin user ID to reassign to (auto-picks next un-notified admin if omitted).',
+  },
+];
+
+const REASSIGN_OP: CustomOperation = {
+  access: 'open',
+  description:
+    'Re-deliver a pending approval card to the next available admin (skipping already-notified ones), or to a specific admin with --to.',
+  args: REASSIGN_ARGS,
+  examples: ['ncl approvals reassign --id appr-123', 'ncl approvals reassign --id appr-123 --to telegram:456'],
+  async handler(args) {
+    const id = typeof args.id === 'string' && args.id.trim() ? args.id.trim() : undefined;
+    if (!id) throw new Error('--id is required');
+    const to = typeof args.to === 'string' && args.to.trim() ? args.to.trim() : undefined;
+    const result = await reassignApproval({ approvalId: id, toUserId: to });
+    if (!result.ok) throw new Error(result.message);
+    return { message: result.message };
+  },
+};
+
+const approvalsResource = getResource('approvals');
+if (approvalsResource) {
+  approvalsResource.customOperations = { ...approvalsResource.customOperations, reassign: REASSIGN_OP };
+}
+
 register({
   name: 'approvals-reassign',
   action: 'approvals.reassign',
   resource: 'approvals',
-  access: 'open',
-  description:
-    'Re-deliver a pending approval card to the next available admin (skipping already-notified ones), or to a specific admin with --to.',
+  access: REASSIGN_OP.access,
+  description: REASSIGN_OP.description,
   parseArgs: (raw) => {
-    const args = normalizeArgs(raw);
-    const id = typeof args.id === 'string' && args.id.trim() ? args.id.trim() : undefined;
-    if (!id) throw new Error('--id is required');
-    const to = typeof args.to === 'string' && args.to.trim() ? args.to.trim() : undefined;
-    return { id, to };
+    try {
+      return validateArgs(REASSIGN_ARGS, normalizeArgs(raw));
+    } catch (e) {
+      const usage = approvalsResource ? renderVerbHelp(approvalsResource, 'reassign') : undefined;
+      const msg = e instanceof Error ? e.message : String(e);
+      throw new Error(usage ? `${msg}\n\n${usage}` : msg, { cause: e });
+    }
   },
-  async handler(args) {
-    const result = await reassignApproval({ approvalId: args.id, toUserId: args.to });
-    if (!result.ok) throw new Error(result.message);
-    return { message: result.message };
-  },
+  handler: (args, ctx) => REASSIGN_OP.handler(args, ctx),
 });
 
 registerDeliveryAction(

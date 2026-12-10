@@ -2,7 +2,7 @@
  * Approval reassignment — re-deliver a pending approval card to the next
  * eligible admin (skipping already-notified ones) or to an explicit admin.
  */
-import type { RawOption } from '../../channels/ask-question.js';
+import { CardTooLongError, cardQuestionTooLong, type RawOption } from '../../channels/ask-question.js';
 import { getDb } from '../../db/connection.js';
 import { getPendingApproval, getSession } from '../../db/sessions.js';
 import { getDeliveryAdapter } from '../../delivery.js';
@@ -64,6 +64,15 @@ export async function getNotifiedApprovers(approvalId: string): Promise<string[]
   return rows.map((r) => r.approver_user_id);
 }
 
+export async function clearNotifiedApprovers(approvalId: string): Promise<void> {
+  await getDb().run('DELETE FROM approval_reassignment_notified WHERE approval_id = ?', approvalId);
+}
+
+export function isReassignableApproval(approval: Pick<PendingApproval, 'action' | 'payload'>): boolean {
+  if (approval.action === 'gateway_request' || approval.action === 'a2a_message_gate') return false;
+  return parseApprovalPayload(approval.payload).pinnedApprover !== true;
+}
+
 async function recordNotifiedApprovers(approvalId: string, approverIds: string[]): Promise<void> {
   const now = new Date().toISOString();
   for (const userId of approverIds) {
@@ -119,7 +128,7 @@ async function bindReassignedMessageId(
 }
 
 export async function getPendingApprovalsForAgentGroup(agentGroupId: string): Promise<PendingApproval[]> {
-  return getDb().all<PendingApproval>(
+  const rows = await getDb().all<PendingApproval>(
     `SELECT pa.*
        FROM pending_approvals pa
        LEFT JOIN sessions s ON s.id = pa.session_id
@@ -128,6 +137,7 @@ export async function getPendingApprovalsForAgentGroup(agentGroupId: string): Pr
       ORDER BY pa.created_at DESC`,
     agentGroupId,
   );
+  return rows.filter(isReassignableApproval);
 }
 
 /**
@@ -239,11 +249,17 @@ async function reassignApprovalInner(opts: ReassignApprovalOptions): Promise<Rea
     options = FALLBACK_APPROVAL_OPTIONS;
   }
 
-  const question = approval.question
-    ? approval.question.startsWith('[Reassigned]')
-      ? approval.question
-      : `[Reassigned]\n\n${approval.question}`
-    : `[Reassigned] ${approval.title}`;
+  let question: string;
+  if (approval.question) {
+    if (approval.question.startsWith('[Reassigned]')) {
+      question = approval.question;
+    } else {
+      const prefixed = `[Reassigned]\n\n${approval.question}`;
+      question = cardQuestionTooLong(approval.title, prefixed) ? approval.question : prefixed;
+    }
+  } else {
+    question = `[Reassigned] ${approval.title}`;
+  }
 
   const claimed = await updatePendingApprovalDelivery(
     approvalId,
@@ -293,7 +309,9 @@ async function reassignApprovalInner(opts: ReassignApprovalOptions): Promise<Rea
       },
       targetUserId,
     );
-    return { ok: false, message: `Could not deliver approval card to ${targetUserId}.` };
+    const reason =
+      err instanceof CardTooLongError ? err.message : `Could not deliver approval card to ${targetUserId}.`;
+    return { ok: false, message: reason };
   }
 
   await recordNotifiedApprovers(approvalId, [...alreadyNotified, targetUserId]);
